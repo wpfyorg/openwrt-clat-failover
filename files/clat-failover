@@ -1,0 +1,102 @@
+#!/bin/sh
+# Prefer a verified IPv4 gateway over an existing CLAT default. See README.md.
+# SPDX-License-Identifier: MIT
+
+log() { logger -t clat-failover "$*"; }
+
+# The device must be the native L3 device, not the CLAT translator. Never
+# rediscover our temporary route as the DHCP gateway after a lease change.
+gateway() {
+    ip -4 -o route show default dev "$wan" | awk '
+        $1 == "default" && $2 == "via" && !/linkdown/ {
+            for (i=1; i<NF; i++) if ($i=="proto" && $(i+1)==242) next
+            print $3; exit
+        }'
+}
+
+owned() {
+    ip -4 -o route show default proto 242 metric 5 | awk '
+        $1=="default" && $2=="via" && $4=="dev" {print $3, $5; exit}'
+}
+
+clear_route() {
+    current=$(owned)
+    [ -n "$current" ] || return 0
+    if ip -4 route del default via "${current% *}" dev "${current#* }" proto 242 metric 5; then
+        log 'Native preference removed; using underlying IPv4 routes'
+    else
+        log 'Could not remove native preference'
+        return 1
+    fi
+}
+
+probe() {
+    # if! forces SO_BINDTODEVICE: no fallback to a successful CLAT connection.
+    # Resolve locally so a DNS outage cannot masquerade as an IPv4 outage.
+    code=$(curl -q -4 --noproxy '*' --interface "if!$wan" --max-time 4 \
+        --resolve "$1:443:$2" --silent --output /dev/null --write-out '%{http_code}' \
+        "https://$1/$3") && [ "$code" = 200 ]
+}
+
+healthy() {
+    probe one.one.one.one 1.1.1.1 cdn-cgi/trace ||
+        probe dns.google 8.8.8.8 'resolve?name=example.com'
+}
+
+reset_counts() { successes=0; failures=0; }
+
+step() {
+    gw=$(gateway)
+    if [ "$gw" != "$last_gw" ]; then
+        reset_counts
+        last_gw=$gw
+    fi
+    current=$(owned)
+    if [ -n "$current" ] && [ "$current" != "$gw $wan" ]; then
+        clear_route || return 1
+        current=''
+    fi
+    [ -n "$gw" ] || return 0
+
+    if healthy; then
+        failures=0
+        [ "$successes" -ge 3 ] || successes=$((successes + 1))
+        if [ "$successes" -ge 3 ] && [ -z "$current" ] && [ "$(gateway)" = "$gw" ]; then
+            # Never replace another routing manager's default.
+            if ip -4 route add default via "$gw" dev "$wan" proto 242 metric 5; then
+                log "Native IPv4 preferred via $wan"
+            else
+                log 'Could not add native preference; check metric 5 and gateway'
+                return 1
+            fi
+        fi
+    else
+        successes=0
+        [ "$failures" -ge 2 ] || failures=$((failures + 1))
+        if [ "$failures" -ge 2 ]; then clear_route; fi
+    fi
+}
+
+wan=${2:-wan}
+case ${1:-} in
+    run)
+        trap 'exit 0' INT TERM HUP
+        trap 'clear_route' EXIT
+        clear_route || exit 1
+        last_gw=''
+        reset_counts
+        while :; do
+            step
+            sleep 20 &
+            wait "$!"
+        done
+        ;;
+    clear) clear_route ;;
+    check)
+        gw=$(gateway)
+        printf 'Device: %s; gateway: %s; preference: %s\n' "$wan" "${gw:-none}" "$(owned)"
+        if [ -n "$gw" ] && healthy; then echo 'Native HTTPS: OK'; else echo 'Native HTTPS: failed'; exit 1; fi
+        ;;
+    library) : ;; # Source functions for the offline test harness.
+    *) echo 'Usage: clat-failover {run|check|clear} [native-device]' >&2; exit 2 ;;
+esac
